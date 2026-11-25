@@ -76,7 +76,7 @@ func (r *Response) decode(decoder *Decoder, buf []byte) (read int, err error) {
 		}
 		read += int(n)
 		buf = buf[n:]
-		if r.body {
+		if r.body || r.eof {
 			return int(n), err
 		}
 	}
@@ -121,8 +121,8 @@ func (r *Response) decode(decoder *Decoder, buf []byte) (read int, err error) {
 					if err != nil {
 						return read, err
 					}
-					if r.body {
-						// Still decoding, need more data
+					if r.body || r.eof {
+						// Still decoding (need more data), or the article ended
 						return read, nil
 					}
 					// =ypart was encountered, switch to body decoding
@@ -379,7 +379,14 @@ func (r *Response) decodeYenc(decoder *Decoder, buf []byte) (consumed int, err e
 	case EndArticle:
 		// Found ".\r\n" - NNTP article terminator, exit body mode
 		r.body = false
-		consumed -= 3 // Back up to include ".\r\n" for terminator detection
+		if consumed >= 3 {
+			consumed -= 3 // Back up to include ".\r\n" for terminator detection
+		} else {
+			// The terminator began in an earlier call (an earlier read, or
+			// input that ensureData cut short), so the line parser won't
+			// see it: the response ends here.
+			r.eof = true
+		}
 	}
 
 	return consumed, nil

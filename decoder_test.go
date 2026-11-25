@@ -344,3 +344,90 @@ func TestXZVERYenc(t *testing.T) {
 		})
 	}
 }
+
+// chunkReader returns its parts one Read at a time.
+type chunkReader struct{ parts [][]byte }
+
+func (r *chunkReader) Read(p []byte) (int, error) {
+	for len(r.parts) > 0 && len(r.parts[0]) == 0 {
+		r.parts = r.parts[1:]
+	}
+	if len(r.parts) == 0 {
+		return 0, io.EOF
+	}
+	n := copy(p, r.parts[0])
+	r.parts[0] = r.parts[0][n:]
+	return n, nil
+}
+
+// TestSplitReadsTerminator delivers two responses in two or three reads,
+// split at every position. Without =yend the first article's terminator is
+// found in body mode, where a split after "\r\n." or "\r\n.\r" panicked.
+// The second response checks that the decoder stays in step; its 200-byte
+// body makes the call after a split long enough for the vector decoders.
+func TestSplitReadsTerminator(t *testing.T) {
+	// "..\x8c\x8d" is a dot-stuffed line: it decodes to 0x04, 'b', 'c'.
+	const body = "=ybegin line=128 size=3 name=x\r\n..\x8c\x8d\r\n"
+	second := "222 0 <b@x>\r\n=ybegin line=128 size=200 name=y\r\n" +
+		strings.Repeat("\x8e", 128) + "\r\n" + strings.Repeat("\x8e", 72) + "\r\n=yend size=200\r\n.\r\n"
+	cases := []struct {
+		name, article string
+		wantErr       error
+	}{
+		{"with yend", "222 0 <a@x>\r\n" + body + "=yend size=3\r\n.\r\n", nil},
+		{"without yend", "222 0 <a@x>\r\n" + body + ".\r\n", ErrDataCorruption},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(tc.article + second)
+			check := func(desc string, parts ...[]byte) {
+				dec := NewDecoder(&chunkReader{parts: parts})
+				resp, err := dec.Next()
+				if tc.wantErr == nil {
+					require.NoError(t, err, desc)
+				} else {
+					require.ErrorIs(t, err, tc.wantErr, desc)
+				}
+				require.NotNil(t, resp, desc)
+				require.Equal(t, []byte{0x04, 'b', 'c'}, resp.Data, desc)
+				resp, err = dec.Next()
+				require.NoError(t, err, "second response, %s", desc)
+				require.Equal(t, bytes.Repeat([]byte("d"), 200), resp.Data, "second response, %s", desc)
+			}
+			check("one read", raw)
+			for i := 1; i < len(raw); i++ {
+				check(fmt.Sprintf("split after %d", i), raw[:i], raw[i:])
+			}
+			// Three reads: both cuts in the first response or just after it.
+			for i := 1; i < len(tc.article); i++ {
+				for j := i + 1; j <= len(tc.article)+4; j++ {
+					check(fmt.Sprintf("split after %d and %d", i, j), raw[:i], raw[i:j], raw[j:])
+				}
+			}
+		})
+	}
+}
+
+// TestEnsureDataCutsTerminator decodes, in one read, articles without =yend
+// whose body is larger than the declared size=3. ensureData then limits each
+// decode call to the room left in Data (1024 bytes at first). With 128-byte
+// lines, bodies of 1006, 1007 and 1020 to 1023 bytes end a call after
+// "\r\n." or "\r\n.\r", which panicked like a split read; 1022 also ends
+// a call with only "\r\n", which decodeGeneric used to leave unconsumed.
+func TestEnsureDataCutsTerminator(t *testing.T) {
+	for size := 960; size <= 1100; size++ {
+		var b strings.Builder
+		b.WriteString("222 0 <c@x>\r\n=ybegin line=128 size=3 name=z\r\n")
+		for left := size; left > 0; left -= 128 {
+			b.WriteString(strings.Repeat("\x8b", min(left, 128)) + "\r\n")
+		}
+		b.WriteString(".\r\n")
+		var resp *Response
+		var err error
+		require.NotPanics(t, func() {
+			resp, err = NewDecoder(strings.NewReader(b.String())).Next()
+		}, "body of %d bytes", size)
+		require.ErrorIs(t, err, ErrDataCorruption, "body of %d bytes", size)
+		require.Equal(t, bytes.Repeat([]byte("a"), size), resp.Data, "body of %d bytes", size)
+	}
+}
